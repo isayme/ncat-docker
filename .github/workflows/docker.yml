@@ -1,0 +1,121 @@
+name: Build Docker Image
+
+on:
+  schedule:
+    # 每周一 UTC 03:00 执行
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOCKERHUB_REPO: isayme/ncat
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v4.1.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Resolve nmap-ncat version
+        id: resolve
+        run: |
+          set -euo pipefail
+
+          pkg_info="$(docker run --rm alpine:latest sh -c 'apk add --no-cache nmap-ncat >/dev/null && apk list --installed nmap-ncat')"
+          echo "$pkg_info"
+
+          pkg_name_version="$(echo "$pkg_info" | awk 'NR == 1 { print $1 }')"
+          case "$pkg_name_version" in
+            nmap-ncat-*) version="${pkg_name_version#nmap-ncat-}" ;;
+            *)
+              echo "Failed to detect nmap-ncat version" >&2
+              exit 1
+              ;;
+          esac
+          if [ -z "$version" ]; then
+            echo "Failed to detect nmap-ncat version" >&2
+            exit 1
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Check if tag already exists
+        id: check
+        run: |
+          set -euo pipefail
+
+          if docker manifest inspect "${DOCKERHUB_REPO}:${{ steps.resolve.outputs.version }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Image ${DOCKERHUB_REPO}:${{ steps.resolve.outputs.version }} already exists, skipping build."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build test image
+        if: steps.check.outputs.exists != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          load: true
+          platforms: linux/amd64
+          tags: ncat:test
+          build-args: |
+            NMAP_NCAT_VERSION=${{ steps.resolve.outputs.version }}
+
+      - name: Test image
+        if: steps.check.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+
+          version="${{ steps.resolve.outputs.version }}"
+
+          pkg_info="$(docker run --rm --entrypoint apk ncat:test list --installed nmap-ncat)"
+          echo "$pkg_info"
+          if ! echo "$pkg_info" | grep -Fq "nmap-ncat-${version} "; then
+            echo "Installed nmap-ncat version does not match ${version}" >&2
+            exit 1
+          fi
+
+          ncat_version="$(docker run --rm ncat:test --version)"
+          echo "$ncat_version"
+          if ! echo "$ncat_version" | grep -Fq "${version%%-*}"; then
+            echo "ncat runtime version does not match package version ${version}" >&2
+            exit 1
+          fi
+
+      - name: Build and Push
+        if: steps.check.outputs.exists != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          push: true
+          platforms: |
+            linux/amd64
+            linux/arm64/v8
+          build-args: |
+            NMAP_NCAT_VERSION=${{ steps.resolve.outputs.version }}
+          tags: |
+            ${{ env.DOCKERHUB_REPO }}:${{ steps.resolve.outputs.version }}
+            ${{ env.DOCKERHUB_REPO }}:latest
+
+      - name: Update Docker Hub description
+        if: steps.check.outputs.exists != 'true'
+        uses: peter-evans/dockerhub-description@v5
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ env.DOCKERHUB_REPO }}
+          readme-filepath: ./README.md
